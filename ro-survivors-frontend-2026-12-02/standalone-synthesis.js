@@ -6,14 +6,22 @@
 // - 精煉與升星：無上限、完全免費、全裝備可升；第 n 級成功率 100%×0.99^(n-1)，
 //   失敗掉一級（0 級不掉）；每級數值 ×1.05 複利（倍率在 main 的 ed() 統一計算）。
 // - 洗鍊：不限品質（有詞綴即可）、免費、選一條詞綴重抽保證不同。
-// - 大熔爐：消耗 3 件同名裝備（不限 Tier/品質，優先消耗最低 Tier、最低品質；
+// - 大熔爐：消耗同名裝備（不限 Tier/品質，優先消耗最低 Tier、最低品質；
 //   排除裝備中、safe 保護、起始/節慶裝備；材料鑲卡退回收藏、寶石退回 stash.jewels）
-//   → 該 itemId 全域等級 +1，效果每級 ×1.5。
-// - 卡片合成：消耗 3 張同卡庫存（未鑲嵌）→ 全域等級 +1，效果每級 ×1.5，免費。
+//   → 該 itemId 全域等級 +1。2026-12-14 重平衡：效果線性 +10%/級（倍率 1+0.1×等級），
+//   下一級需求 ⌈3×1.1^目前等級⌉ 件，不封頂。
+// - 卡片合成：消耗同卡庫存（未鑲嵌）→ 全域等級 +1，效果與需求同大熔爐，免費。
 // 全域等級存 stash.gearFusion / stash.cardFusion / stash.fusionStats，
 // 並同步到 globalThis.__roFusion 供 main 的倍率錨點同步讀取。
 
-const FUSION_MULT = 1.5;
+const fusionMult = (level) => 1 + 0.1 * level;
+const fusionCost = (level) => Math.ceil(3 * Math.pow(1.1, level));
+// 以 have 件材料、目前等級 level，最多可升幾級、共消耗多少
+function fusionPlan(have, level) {
+  let times = 0, spent = 0;
+  while (spent + fusionCost(level + times) <= have) { spent += fusionCost(level + times); times++; }
+  return { times, spent };
+}
 const LEVEL_MULT = 1.05;
 const successRate = (targetLevel) => Math.pow(0.99, Math.max(0, targetLevel - 1)); // 0..1
 const fmtMult = (m) => "×" + (m >= 100 ? m.toFixed(0) : m >= 10 ? m.toFixed(1) : m.toFixed(2));
@@ -74,7 +82,7 @@ function furnaceGroups(stash) {
   return groups;
 }
 
-// 熔掉 list 前 count 件（count 為 3 的倍數），鑲卡與寶石退回
+// 熔掉 list 前 count 件，鑲卡與寶石退回
 function consumeGear(stash, list, count) {
   const victims = list.slice(0, count);
   const uids = new Set(victims.map((v) => v.uid));
@@ -96,12 +104,15 @@ function consumeGear(stash, list, count) {
 function fuseGear(itemId, times) {
   const stash = readStash();
   const list = furnaceGroups(stash).get(itemId) ?? [];
-  const possible = Math.floor(list.length / 3);
-  const n = Math.min(times, possible);
+  const level = gearLevel(stash, itemId);
+  const plan = fusionPlan(list.length, level);
+  const n = Math.min(times, plan.times);
   if (n <= 0) return 0;
-  consumeGear(stash, list, n * 3);
-  stash.gearFusion[itemId] = gearLevel(stash, itemId) + n;
-  stash.fusionStats.gear += n * 3;
+  let spent = 0;
+  for (let i = 0; i < n; i++) spent += fusionCost(level + i);
+  consumeGear(stash, list, spent);
+  stash.gearFusion[itemId] = level + n;
+  stash.fusionStats.gear += spent;
   writeStash(stash);
   return n;
 }
@@ -109,12 +120,16 @@ function fuseGear(itemId, times) {
 function fuseCard(cardId, times) {
   const stash = readStash();
   const have = stash.cards[cardId] ?? 0;
-  const n = Math.min(times, Math.floor(have / 3));
+  const level = cardLevel(stash, cardId);
+  const plan = fusionPlan(have, level);
+  const n = Math.min(times, plan.times);
   if (n <= 0) return 0;
-  stash.cards[cardId] = have - n * 3;
+  let spent = 0;
+  for (let i = 0; i < n; i++) spent += fusionCost(level + i);
+  stash.cards[cardId] = have - spent;
   if (stash.cards[cardId] <= 0) delete stash.cards[cardId];
-  stash.cardFusion[cardId] = cardLevel(stash, cardId) + n;
-  stash.fusionStats.card += n * 3;
+  stash.cardFusion[cardId] = level + n;
+  stash.fusionStats.card += spent;
   writeStash(stash);
   return n;
 }
@@ -243,17 +258,17 @@ function renderPanel(panel) {
     const q = searchText.trim().toLowerCase();
     let rows = [...groups.entries()].map(([itemId, list]) => ({ itemId, list, level: gearLevel(stash, itemId) }));
     rows.sort((x, y) => y.list.length - x.list.length);
-    if (onlyEnough) rows = rows.filter((r) => r.list.length >= 3);
+    if (onlyEnough) rows = rows.filter((r) => r.list.length >= fusionCost(r.level));
     if (q) rows = rows.filter((r) => A.itemName(r.itemId).toLowerCase().includes(q));
     html += `<div class="syn-head">裝備大熔爐 — 累計熔化 ${stash.fusionStats.gear} 件</div>
       <div class="syn-tools"><input type="search" id="syn-search" placeholder="搜尋裝備" value="${esc(searchText)}">
       <label><input type="checkbox" id="syn-only" ${onlyEnough ? "checked" : ""}> 只顯示數量夠的</label></div>`;
     html += rows.slice(0, 200).map((r) => {
       const def = A.gearDefinitions[r.itemId];
-      const times = Math.floor(r.list.length / 3);
+      const times = fusionPlan(r.list.length, r.level).times;
       return `<div class="syn-row"><img src="${esc(A.itemIcon(r.itemId))}" alt="">
         <div class="syn-info"><b>${esc(A.itemName(r.itemId))}${r.level ? ` +${r.level}` : ""}</b>
-        <small>可熔 ${r.list.length} 件 · ${esc(def?.slot ?? "")} · 效果 ${fmtMult(Math.pow(FUSION_MULT, r.level))} → ${fmtMult(Math.pow(FUSION_MULT, r.level + 1))}</small></div>
+        <small>可熔 ${r.list.length} 件 · 下一級需 ${fusionCost(r.level)} 件 · ${esc(def?.slot ?? "")} · 效果 ${fmtMult(fusionMult(r.level))} → ${fmtMult(fusionMult(r.level + 1))}</small></div>
         <div class="syn-btns"><button class="ro-btn small" data-fuse-gear="${r.itemId}" ${times ? "" : "disabled"}>熔煉 1 次</button>
         <button class="ro-btn small" data-fuse-gear-all="${r.itemId}" ${times ? "" : "disabled"}>全部（${times} 次）</button></div></div>`;
     }).join("") || `<div>沒有可熔的裝備。</div>`;
@@ -265,18 +280,18 @@ function renderPanel(panel) {
       .filter(([id, n]) => n > 0 && A.cardDefinitions[id])
       .map(([id, n]) => ({ id: Number(id), n, level: cardLevel(stash, id) }));
     rows.sort((x, y) => y.n - x.n);
-    if (onlyEnough) rows = rows.filter((r) => r.n >= 3);
+    if (onlyEnough) rows = rows.filter((r) => r.n >= fusionCost(r.level));
     if (q) rows = rows.filter((r) => A.cardName(r.id).toLowerCase().includes(q));
     html += `<div class="syn-head">卡片合成 — 累計合成 ${stash.fusionStats.card} 張</div>
       <div class="syn-tools"><input type="search" id="syn-search" placeholder="搜尋卡片" value="${esc(searchText)}">
       <label><input type="checkbox" id="syn-only" ${onlyEnough ? "checked" : ""}> 只顯示張數夠的</label></div>`;
     html += rows.slice(0, 200).map((r) => {
       const def = A.cardDefinitions[r.id];
-      const times = Math.floor(r.n / 3);
+      const times = fusionPlan(r.n, r.level).times;
       const lines = A.bonusLines(def.bonuses ?? []);
       return `<div class="syn-row"><img src="${esc(A.cardIcon())}" alt="">
         <div class="syn-info"><b>${esc(A.cardName(r.id))}${r.level ? ` +${r.level}` : ""}</b>
-        <small>庫存 ${r.n} 張 · 效果 ${fmtMult(Math.pow(FUSION_MULT, r.level))} → ${fmtMult(Math.pow(FUSION_MULT, r.level + 1))}${lines.length ? " · " + esc(lines.join("、")) : ""}</small></div>
+        <small>庫存 ${r.n} 張 · 下一級需 ${fusionCost(r.level)} 張 · 效果 ${fmtMult(fusionMult(r.level))} → ${fmtMult(fusionMult(r.level + 1))}${lines.length ? " · " + esc(lines.join("、")) : ""}</small></div>
         <div class="syn-btns"><button class="ro-btn small" data-fuse-card="${r.id}" ${times ? "" : "disabled"}>合成 1 張</button>
         <button class="ro-btn small" data-fuse-card-all="${r.id}" ${times ? "" : "disabled"}>全部（${times} 次）</button></div></div>`;
     }).join("") || `<div>沒有可合成的卡片。</div>`;
